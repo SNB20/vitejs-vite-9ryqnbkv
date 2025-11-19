@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Vite + React + TS</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+// This file now acts as a client-side service to communicate with our own secure backend.
+// The direct Gemini API calls for 'diagnosePlant' have been moved to the serverless function in `/api/diagnose.ts`.
+import { GoogleGenAI, Part, GenerateContentResponse } from "@google/genai";
+import { DiagnosisResult, FarmPlan, FarmTask, SoilReportResult, SoilTestingGuide, CultivationGuide } from '../types';
+
+/**
+ * NOTE: For a full production setup, the getAiClient function and direct API calls below
+ * should also be moved to their own respective backend serverless functions 
+ * (e.g., /api/chat, /api/speech) to ensure all API keys are kept secure.
+ * Only `diagnosePlant` has been migrated in this example.
+ */
+let ai: GoogleGenAI | undefined;
+
+function getAiClient(): GoogleGenAI {
+    if (ai) {
+        return ai;
+    }
+    
+    // Support both Vite (import.meta.env) and generic process.env
+    const apiKey = (import.meta as any).env?.VITE_API_KEY || process.env.API_KEY;
+
+    if (!apiKey) {
+        // Throw a clearer error for production environments
+        throw new Error("API Key is missing. Please check your .env file or environment variables.");
+    }
+    ai = new GoogleGenAI({ apiKey: apiKey });
+    return ai;
+}
+
+/**
+ * Sends diagnosis data to a secure backend endpoint instead of calling the Gemini API directly.
+ * The backend handles the API key and the actual call to the Gemini service.
+ */
+export async function diagnosePlant(imageParts: Part[], userPrompt: string, language: string, persona: string): Promise<DiagnosisResult> {
+    try {
+        const response = await fetch('/api/diagnose', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ imageParts, userPrompt, language, persona }),
+        });
+
+        const result = await response.json();
+
+        if (!response.ok) {
+            // Forward the error message from the backend
+            throw new Error(result.error || `Server responded with status ${response.status}`);
+        }
+
+        return result as DiagnosisResult;
+
+    } catch (error) {
+        console.error("Error calling backend service for diagnosis:", error);
+        
+        let userMessage = "Failed to get a diagnosis. The service might be temporarily unavailable.";
+        if (error instanceof Error) {
+            const errorMessage = error.message.toLowerCase();
+            if (errorMessage.includes("failed to fetch") || errorMessage.includes("network")) {
+                userMessage = "Cannot connect to the AI service. Please check your internet connection and try again.";
+            } else {
+                // Use the error message from our backend if available
+                userMessage = error.message;
+            }
+        }
+        throw new Error(userMessage);
+    }
+}
+
+// --- The functions below still call Gemini directly from the client. ---
+// --- For a full production app, these should also be moved to backend endpoints. ---
+
+export async function getChatResponse(
+    history: { role: 'user' | 'model', parts: { text: string }[] }[],
+    newMessage: string,
+    useSearchGrounding: boolean,
+    language: string
+): Promise<GenerateContentResponse> {
+    try {
+        const aiClient = getAiClient();
+        const modelName = useSearchGrounding ? 'gemini-2.5-flash' : 'gemini-2.5-flash-lite';
+        
+        const chat = aiClient.chats.create({
+            model: modelName,
+            history,
+            config: {
+                systemInstruction: `You are a world-class agricultural expert AI. The user has selected the response language as '${language}'. ALL of your output, without exception, MUST be in ${language}. After fulfilling this language requirement, your goal is to provide helpful, accurate, and comprehensive answers to questions about farming, agriculture, crop science, and plant care. Respond in a clear, structured, and easy-to-understand manner. Use markdown for formatting where appropriate (e.g., lists, bold text).`,
+                ...(useSearchGrounding && { tools: [{ googleSearch: {} }] })
+            }
+        });
+
+        const response = await chat.sendMessage({ message: newMessage });
+        return response;
+    } catch (error) {
+        console.error("Error calling Gemini API for 'ask' feature:", error);
+        
+        let userMessage = "Failed to get a response from the AI. The service might be temporarily unavailable.";
+        
+        if (error instanceof Error) {
+            const errorMessage = error.message.toLowerCase();
+            if (errorMessage.includes("api key not valid") || errorMessage.includes("api_key_not_valid")) {
+                userMessage = "The application is not configured correctly. The API key is invalid or missing.";
+            } else if (errorMessage.includes("api_key environment variable not set") || errorMessage.includes("api key is missing")) {
+                userMessage = "API Key is missing. Please configure the application.";
+            } else if (errorMessage.includes("429") || errorMessage.includes("rate limit")) {
+                userMessage = "The service is currently busy due to high demand. Please try again in a moment.";
+            } else if (errorMessage.includes("safety") || errorMessage.includes("blocked")) {
+                userMessage = "The request was blocked for safety reasons. Please rephrase your question.";
+            } else if (errorMessage.includes("network") || errorMessage.includes("fetch") || errorMessage.includes("failed to fetch")) {
+                userMessage = "Cannot connect to the AI service. Please check your internet connection and try again.";
+            }
+        }
+        
+        throw new Error(userMessage);
+    }
+}
+
+
+export async function generateSpeech(text: string): Promise<string> {
+    try {
+        const aiClient = getAiClient();
+        const response = await aiClient.models.generateContent({
+            model: "gemini-2.5-flash-preview-tts",
+            contents: [{ parts: [{ text: `Say with a friendly and clear tone: ${text}` }] }],
+            config: {
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                    voiceConfig: {
+                        prebuiltVoiceConfig: { voiceName: 'Kore' }, // A pleasant, clear voice
+                    },
+                },
+            },
+        });
+        
+        const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        if (!base64Audio) {
+            throw new Error("No audio data returned from the API.");
+        }
+        return base64Audio;
+    } catch (error) {
+         console.error("Error generating speech:", error);
+         // Simplified error handling for user
+        if (error instanceof Error && (error.message.toLowerCase().includes('network') || error.message.toLowerCase().includes('fetch'))) {
+            throw new Error("Could not connect to the speech service. Please check your internet connection.");
+        }
+        throw new Error("Failed to generate speech. The service may be temporarily unavailable.");
+    }
+}
+
+
+const farmPlanSchema = {
+    type: 'OBJECT',
+    properties: {
+        tasks: {
+            type: 'ARRAY',
+            description: "A list of actionable tasks for the farmer. Each task represents a high-level goal.",
+            items: {
+                type: 'OBJECT',
+                properties: {
+                    taskName: { 
+                        type: 'STRING',
+                        description: "A concise name for the high-level goal (e.g., 'Control Powdery Mildew')."
+                    },
+                    category: {
+                        type: 'STRING',
+                        'enum': ['Scouting', 'Treatment', 'Prevention', 'Irrigation', 'Fertilization', 'Pruning', 'Soil Management', 'Harvesting', 'General Care'],
+                        description: "The category of the farm operation."
+                    },
+                    options: {
+                        type: 'ARRAY',
+                        description: "An array of alternative options or methods to accomplish the task. Provide at least two options where possible to give the user a choice.",
+                        items: {
+                            type: 'OBJECT',
+                            properties: {
+                                optionName: {
+                                    type: 'STRING',
+                                    description: "The specific name of this method (e.g., 'Apply Neem Oil Spray')."
+                                },
+                                details: {
+                                    type: 'STRING',
+                                    description: "A detailed, step-by-step description of how to perform this specific option."
+                                },
+                                cost: {
+                                    type: 'STRING',
+                                    'enum': ['Low', 'Medium', 'High'],
+                                    description: "An estimated cost level for implementing this option."
+                                },
+                                type: {
+                                    type: 'STRING',
+                                    'enum': ['Organic', 'Chemical', 'Cultural', 'Biological', 'Physical'],
+                                    description: "The type of intervention (e.g., Organic, Chemical)."
+                                }
+                            },
+                            required: ['optionName', 'details', 'cost', 'type']
+                        }
+                    },
+                    timing: {
+                        type: 'STRING',
+                        description: "When or how often the task should be performed (e.g., 'Immediately', 'Weekly for 3 weeks', 'At sunrise'). This timing applies to all options."
+                    }
+                },
+                required: ['taskName', 'category', 'options', 'timing']
+            }
+        }
+    },
+    required: ['tasks']
+};
+
+
+export async function generateFarmPlan(diagnosis: DiagnosisResult, language: string): Promise<Omit<FarmPlan, 'historyId'>> {
+    const systemInstruction = `You are a helpful farm operations planning assistant. The user has provided a plant diagnosis in JSON format. Your task is to analyze this diagnosis and convert it into a structured, actionable farm plan. The response must be in the '${language}' language. Each task in the plan should represent a high-level goal (e.g., 'Control Aphids'). For each task, you MUST provide an array of 'options' which are different methods to achieve the goal. For example, for 'Control Aphids', options could be 'Apply Neem Oil' or 'Introduce Ladybugs'. To help the user minimize costs and avoid duplicate operations, provide distinct alternatives, especially for treatments. For each option, provide a clear name, detailed step-by-step instructions, an estimated cost level ('Low', 'Medium', 'High'), and the type of intervention ('Organic', 'Chemical', etc.). Structure your entire response as a single JSON object that strictly adheres to the provided schema. Do not include any text, markdown, or code block fences outside of the JSON object.`;
+
+    const userPrompt = `Based on the following diagnosis, create a farm operations plan:\n\n${JSON.stringify(diagnosis, null, 2)}`;
+
+    let response: GenerateContentResponse;
+    try {
+        const aiClient = getAiClient();
+        response = await aiClient.models.generateContent({
+            model: "gemini-2.5-flash",
+            contents: [{
+                parts: [{ text: userPrompt }]
+            }],
+            config: {
+                systemInstruction,
+                responseMimeType: "application/json",
+                responseSchema: farmPlanSchema,
+                temperature: 0.3,
+            },
+        });
+    } catch (error) {
+        console.error("Error calling Gemini API for farm plan generation:", error);
+        let userMessage = "Failed to generate a farm plan. The AI service may be temporarily unavailable.";
+         if (error instanceof Error) {
+            if (error.message.toLowerCase().includes('network') || error.message.toLowerCase().includes('fetch')) {
+                 userMessage = "Cannot connect to the AI service. Please check your internet connection.";
+            } else if (error.message.toLowerCase().includes('api key')) {
+                userMessage = "The application is not configured correctly. The API key is invalid or missing.";
+            }
+        }
+        throw new Error(userMessage);
+    }
+
+    try {
+        const responseText = response.text.trim();
+        if (!responseText) {
+            throw new Error("The AI returned an empty plan. This might be due to a temporary issue or safety filters.");
+        }
+        const planData = JSON.parse(responseText) as { tasks: Omit<FarmTask, 'id' | 'completed' | 'selectedOptions'>[] };
+        
+        // Add id and completed status to each task
+        const tasksWithIds = planData.tasks.map((task, index) => ({
+            ...task,
+            id: Date.now() + index, // Simple unique ID generation
+            completed: false,
+        }));
+
+        // FIX: The returned object was missing the 'isCompleted' property, which is required by the `Omit<FarmPlan, 'historyId'>` type. A new plan should default to not being completed.
+        return { tasks: tasksWithIds, isCompleted: false };
+
+    } catch (error) {
+        console.error("Error parsing farm plan JSON response:", error);
+        if (response?.text) {
+          console.error("Raw Gemini response:", response.text);
+        }
+        throw new Error("The AI returned an invalid plan format that could not be understood.");
+    }
+}
+
+const fertilizerRecommendationSchema = {
+    type: 'OBJECT',
+    properties: {
+        organicRecommendations: {
+            type: 'ARRAY',
+            description: "A list of organic fertilizer recommendations.",
+            items: {
+                type: 'OBJECT',
+                properties: {
+                    fertilizerName: { type: 'STRING', description: "The name of the organic fertilizer (e.g., 'Aged Compost', 'Bone Meal')." },
+                    applicationRate: { type: 'STRING', description: "How much to apply. The quantity MUST be specified in kilograms (kg) or grams (g). For example: '1.5 kg per 100 sq ft' or '500 g per plant'." },
+                    applicationTiming: { type: 'STRING', description: "When to apply it (e.g., 'Incorporate into soil 2 weeks before planting')." },
+                    notes: { type: 'STRING', description: "Additional notes or reasons for this recommendation." }
+                },
+                required: ['fertilizerName', 'applicationRate', 'applicationTiming', 'notes']
+            }
+        },
+        inorganicRecommendations: {
+            type: 'ARRAY',
+            description: "A list of inorganic (synthetic) fertilizer recommendations.",
+            items: {
+                type: 'OBJECT',
+                properties: {
+                    fertilizerName: { type: 'STRING', description: "The name or N-P-K ratio of the fertilizer (e.g., '10-10-10 NPK', 'Urea')." },
+                    applicationRate: { type: 'STRING', description: "How much to apply. The quantity MUST be specified in kilograms (kg) or grams (g). For example: '1.5 kg per 100 sq ft' or '500 g per plant'." },
+                    applicationTiming: { type: 'STRING', description: "When to apply it (e.g., 'At planting time and again at first flowering')." },
+                    notes: { type: 'STRING', description: "Additional notes, such as safety precautions." }
+                },
+                required: ['fertilizerName', 'applicationRate', 'applicationTiming', 'notes']
+            }
+        },
+        generalAdvice: {
+            type: 'STRING',
+            description: "Overall advice for soil improvement based on the provided data, such as pH adjustments or improving soil structure."
+        }
+    },
+    required: ['organicRecommendations', 'inorganicRecommendations', 'generalAdvice']
+};
+
+export async function getSoilFertilizerRecommendations(soilData: { [key: string]: string }, cropType: string, language: string): Promise<SoilReportResult> {
+    const aiClient = getAiClient();
+    const systemInstruction = `You are an expert agronomist and soil scientist AI. Your primary task is to provide tailored fertilizer recommendations based on soil test results for a specific crop. The user has selected '${language}' as their response language. ALL text in your JSON response must be in ${language}. Analyze the provided soil data and crop type. Generate a list of both organic and inorganic fertilizer options. For each recommendation, provide the fertilizer name, application rate, timing, and any relevant notes. Also, provide general advice for improving the soil. Structure your entire response as a single JSON object that strictly adheres to the provided schema. Do not include any text, markdown, or code block fences outside of the JSON object.`;
+
+    const soilDataString = Object.entries(soilData)
+        .filter(([key, value]) => value.trim() !== '')
+        .map(([key, value]) => `${key}: ${value}`)
+        .join(', ');
+
+    const userPrompt = `Generate fertilizer recommendations for growing ${cropType} with the following soil test results: ${soilDataString}.`;
+
+    let response: GenerateContentResponse;
+    try {
+        response = await aiClient.models.generateContent({
+            model: "gemini-2.5-flash",
+            contents: [{ parts: [{ text: userPrompt }] }],
+            config: {
+                systemInstruction,
+                responseMimeType: "application/json",
+                responseSchema: fertilizerRecommendationSchema,
+                temperature: 0.3,
+            },
+        });
+    } catch (error) {
+        console.error("Error calling Gemini API for soil recommendations:", error);
+        // Using similar error handling as diagnosePlant
+        let userMessage = "Failed to get recommendations from the AI. The service might be temporarily unavailable.";
+        if (error instanceof Error) {
+            const errorMessage = error.message.toLowerCase();
+            if (errorMessage.includes("api key")) {
+                userMessage = "The application is not configured correctly. The API key is invalid or missing.";
+            } else if (errorMessage.includes("rate limit")) {
+                userMessage = "The service is currently busy. Please try again in a moment.";
+            } else if (errorMessage.includes("network") || errorMessage.includes("fetch")) {
+                userMessage = "Cannot connect to the AI service. Please check your internet connection.";
+            }
+        }
+        throw new Error(userMessage);
+    }
+
+    try {
+        const responseText = response.text.trim();
+        if (!responseText) {
+            throw new Error("The AI returned an empty response.");
+        }
+        const result = JSON.parse(responseText) as SoilReportResult;
+        return result;
+    } catch (error) {
+        console.error("Error parsing soil recommendation JSON:", error);
+        if (response?.text) {
+          console.error("Raw Gemini response:", response.text);
+        }
+        throw new Error("The AI returned an invalid response format.");
+    }
+}
+
+const soilTestingGuideSchema = {
+    type: 'OBJECT',
+    properties: {
+        title: {
+            type: 'STRING',
+            description: 'The main title for the guide.'
+        },
+        intro: {
+            type: 'STRING',
+            description: 'A short introductory sentence for the guide.'
+        },
+        steps: {
+            type: 'ARRAY',
+            description: 'An array of steps for the guide.',
+            items: {
+                type: 'OBJECT',
+                properties: {
+                    title: {
+                        type: 'STRING',
+                        description: 'The title for this step (e.g., "1. Take a Good Sample").'
+                    },
+                    points: {
+                        type: 'ARRAY',
+                        description: 'An array of strings, where each string is a bullet point instruction for this step.',
+                        items: { type: 'STRING' }
+                    }
+                },
+                required: ['title', 'points']
+            }
+        }
+    },
+    required: ['title', 'intro', 'steps']
+};
+
+export async function generateSoilTestingGuide(language: string): Promise<SoilTestingGuide> {
+    const aiClient = getAiClient();
+    const systemInstruction = `You are an expert agricultural assistant. Your task is to generate a comprehensive, easy-to-follow guide on how to perform a soil test. The guide is for home gardeners and small farmers. It must include four main steps: taking a sample, finding a lab, getting the report, and using the report to get recommendations. For the 'taking a sample' step, you MUST provide specific, detailed instructions. These details must include: the necessary tools (like a clean bucket and shovel), the correct sampling depth (e.g., 6-8 inches), the recommended sampling pattern (e.g., a zig-zag pattern), the number of sub-samples to collect from the area, how to mix them to create a composite sample, and what to avoid (e.g., sampling from atypical spots like compost piles or recently fertilized areas). Your entire response MUST be in the '${language}' language and structured as a single JSON object that strictly adheres to the provided schema. Do not include any text outside of the JSON object.`;
+    
+    const userPrompt = `Generate the soil testing guide.`;
+
+    let response: GenerateContentResponse;
+    try {
+        response = await aiClient.models.generateContent({
+            model: "gemini-2.5-flash",
+            contents: [{ parts: [{ text: userPrompt }] }],
+            config: {
+                systemInstruction,
+                responseMimeType: "application/json",
+                responseSchema: soilTestingGuideSchema,
+                temperature: 0.2,
+            },
+        });
+    } catch (error) {
+        console.error("Error calling Gemini API for soil testing guide:", error);
+        let userMessage = "Failed to get the guide from the AI. The service might be temporarily unavailable.";
+         if (error instanceof Error) {
+            if (error.message.toLowerCase().includes('network') || error.message.toLowerCase().includes('fetch')) {
+                 userMessage = "Cannot connect to the AI service. Please check your internet connection.";
+            }
+        }
+        throw new Error(userMessage);
+    }
+
+    try {
+        const responseText = response.text.trim();
+        if (!responseText) {
+            throw new Error("The AI returned an empty guide.");
+        }
+        return JSON.parse(responseText) as SoilTestingGuide;
+    } catch (error) {
+        console.error("Error parsing soil testing guide JSON:", error);
+        if (response?.text) {
+          console.error("Raw Gemini response:", response.text);
+        }
+        throw new Error("The AI returned an invalid guide format.");
+    }
+}
+
+
+const cultivationGuideSchema = {
+    type: 'OBJECT',
+    properties: {
+        plantName: {
+            type: 'STRING',
+            description: "The common name of the plant this guide is for."
+        },
+        location: {
+            type: 'STRING',
+            description: "The location (country, state) for which this guide is tailored."
+        },
+        organicGuide: {
+            type: 'OBJECT',
+            description: "A comprehensive guide for 100% organic cultivation.",
+            properties: {
+                introduction: {
+                    type: 'STRING',
+                    description: "An encouraging introduction to growing this plant organically."
+                },
+                steps: {
+                    type: 'ARRAY',
+                    description: "Chronological steps for organic cultivation.",
+                    items: {
+                        type: 'OBJECT',
+                        properties: {
+                            stepName: { type: 'STRING', description: "Title of the cultivation step (e.g., 'Soil Preparation')." },
+                            description: { type: 'STRING', description: "General description of what to do in this step." },
+                            methods: {
+                                type: 'ARRAY',
+                                items: { type: 'STRING' },
+                                description: "A list of specific 100% organic methods, materials, or products for this step."
+                            }
+                        },
+                        required: ['stepName', 'description', 'methods']
+                    }
+                },
+                generalTips: {
+                    type: 'ARRAY',
+                    items: { type: 'STRING' },
+                    description: "General tips for successful organic cultivation."
+                }
+            },
+            required: ['introduction', 'steps', 'generalTips']
+        },
+        regularGuide: {
+            type: 'OBJECT',
+            description: "A comprehensive guide for regular (conventional/chemical) cultivation.",
+            properties: {
+                introduction: {
+                    type: 'STRING',
+                    description: "An introduction to growing this plant using conventional methods."
+                },
+                steps: {
+                    type: 'ARRAY',
+                    description: "Chronological steps for regular cultivation.",
+                    items: {
+                        type: 'OBJECT',
+                        properties: {
+                            stepName: { type: 'STRING', description: "Title of the cultivation step (e.g., 'Fertilization')." },
+                            description: { type: 'STRING', description: "General description of what to do in this step." },
+                            methods: {
+                                type: 'ARRAY',
+                                items: { type: 'STRING' },
+                                description: "A list of specific conventional/chemical methods, materials, or products for this step."
+                            }
+                        },
+                        required: ['stepName', 'description', 'methods']
+                    }
+                },
+                generalTips: {
+                    type: 'ARRAY',
+                    items: { type: 'STRING' },
+                    description: "General tips for successful regular cultivation."
+                }
+            },
+            required: ['introduction', 'steps', 'generalTips']
+        }
+    },
+    required: ['plantName', 'location', 'organicGuide', 'regularGuide']
+};
+
+export async function generateCultivationGuide(plantName: string, country: string, state: string, language: string): Promise<CultivationGuide> {
+    const aiClient = getAiClient();
+    const systemInstruction = `You are an expert horticulturalist AI. Your primary task is to generate two separate, comprehensive, step-by-step cultivation guides for a specific plant, tailored to a specific location. The user has selected '${language}' as their response language. ALL text in your JSON response must be in ${language}. The first guide, 'organicGuide', must contain only 100% organic methods. The second guide, 'regularGuide', should contain conventional/chemical methods. Both guides must be complete and stand-alone. For each step, provide specific, actionable methods. Tailor the advice based on the provided location (country and state), considering factors like climate, planting seasons, and common local pests. Structure your entire response as a single JSON object that strictly adheres to the provided schema. Do not include any text, markdown, or code block fences outside of the JSON object.`;
+
+    const userPrompt = `Generate a cultivation guide for ${plantName} suitable for growing in ${state}, ${country}.`;
+
+    let response: GenerateContentResponse;
+    try {
+        response = await aiClient.models.generateContent({
+            model: "gemini-2.5-flash",
+            contents: [{ parts: [{ text: userPrompt }] }],
+            config: {
+                systemInstruction,
+                responseMimeType: "application/json",
+                responseSchema: cultivationGuideSchema,
+                temperature: 0.4,
+            },
+        });
+    } catch (error) {
+        console.error("Error calling Gemini API for cultivation guide:", error);
+        let userMessage = "Failed to get a cultivation guide from the AI. The service might be temporarily unavailable.";
+        if (error instanceof Error) {
+            const errorMessage = error.message.toLowerCase();
+            if (errorMessage.includes("api key")) {
+                userMessage = "The application is not configured correctly. The API key is invalid or missing.";
+            } else if (errorMessage.includes("rate limit")) {
+                userMessage = "The service is currently busy. Please try again in a moment.";
+            } else if (errorMessage.includes("network") || errorMessage.includes("fetch")) {
+                userMessage = "Cannot connect to the AI service. Please check your internet connection.";
+            }
+        }
+        throw new Error(userMessage);
+    }
+
+    try {
+        const responseText = response.text.trim();
+        if (!responseText) {
+            throw new Error("The AI returned an empty response for the cultivation guide.");
+        }
+        const result = JSON.parse(responseText) as CultivationGuide;
+        return result;
+    } catch (error) {
+        console.error("Error parsing cultivation guide JSON:", error);
+        if (response?.text) {
+          console.error("Raw Gemini response:", response.text);
+        }
+        throw new Error("The AI returned an invalid response format for the cultivation guide.");
+    }
+}
